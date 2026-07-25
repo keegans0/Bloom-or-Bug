@@ -68,7 +68,7 @@ const FLOWER_COLORS: FlowerColor[] = [
   { petal: "#f5a6ff", petalDark: "#8e3aa8", center: "#fff6ea", glow: "245,166,255" },
 ];
 
-const GRAVITY = 0.28;
+const GRAVITY = 0.42;
 const PLAYER_ID_KEY = "bloom-player-id";
 
 function getOrCreatePlayerId(): string {
@@ -136,7 +136,7 @@ export default function BloomGame() {
     reactionTimes: [] as number[],
     frame: 0,
     spawnTimer: 0,
-    spawnInterval: 70,
+    spawnInterval: 52,
     elapsed: 0,
     objects: [] as GameObject[],
     particles: [] as Particle[],
@@ -253,7 +253,7 @@ export default function BloomGame() {
     s.reactionTimes = [];
     s.frame = 0;
     s.spawnTimer = 0;
-    s.spawnInterval = 70;
+    s.spawnInterval = 52;
     s.elapsed = 0;
     s.objects = [];
     s.particles = [];
@@ -623,6 +623,7 @@ export default function BloomGame() {
     const ctx = ctxRef.current!;
     const s = stateRef.current;
     for (const o of s.objects) {
+      if (o.sliced) continue;
       ctx.save();
       ctx.translate(Math.floor(o.x), Math.floor(o.y));
       ctx.rotate(o.rot);
@@ -897,7 +898,7 @@ export default function BloomGame() {
 
       if (s.running) {
         s.elapsed += dt;
-        s.spawnInterval = Math.max(28, 70 - Math.floor(s.elapsed / 240) * 4);
+        s.spawnInterval = Math.max(18, 52 - Math.floor(s.elapsed / 200) * 4);
         s.spawnTimer += dt;
         if (s.spawnTimer > s.spawnInterval) {
           s.spawnTimer = 0;
