@@ -2,7 +2,7 @@
 
 A fast-paced arcade slicing game — slice the flowers, dodge the bugs, and chase the high score. Built with React, TypeScript, and HTML5 Canvas, with online leaderboards powered by Supabase.
 
-**🎮 [Play the live game here](https://your-netlify-url.netlify.app)** *(replace with your actual Netlify URL)*
+**🎮 [Play the live game here](https://bloomorbug.netlify.app/)** *(replace with your actual Netlify URL)*
 
 ## Gameplay
 
