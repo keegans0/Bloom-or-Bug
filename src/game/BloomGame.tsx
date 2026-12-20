@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, useCallback } from "react";
 import { AudioEngine, type Settings } from "@/game/audio";
 import { supabase } from "@/lib/supabase";
+import { cleanName, fetchTopScores, submitScore, type LeaderboardEntry } from "@/lib/leaderboard";
 
 type Phase = "start" | "playing" | "paused" | "over";
 
@@ -51,16 +52,6 @@ type Shockwave = {
 
 type TrailPoint = { x: number; y: number; t: number };
 
-type LeaderboardEntry = {
-  id: string;
-  player_name: string;
-  score: number;
-  best_combo: number;
-  accuracy_pct: number;
-  avg_reaction_ms: number;
-  created_at: string;
-};
-
 const FLOWER_COLORS: FlowerColor[] = [
   { petal: "#ff9fcb", petalDark: "#d14e8c", center: "#fff6ea", glow: "255,159,203" },
   { petal: "#ffb7d9", petalDark: "#c23e7a", center: "#fff0f5", glow: "255,183,217" },
@@ -70,6 +61,7 @@ const FLOWER_COLORS: FlowerColor[] = [
 
 const GRAVITY = 0.42;
 const PLAYER_ID_KEY = "bloom-player-id";
+const PLAYER_NAME_KEY = "bloom-player-name";
 
 function getOrCreatePlayerId(): string {
   try {
@@ -116,6 +108,10 @@ export default function BloomGame() {
   const [showLeaderboard, setShowLeaderboard] = useState(false);
   const [leaderboard, setLeaderboard] = useState<LeaderboardEntry[]>([]);
   const [loadingLeaderboard, setLoadingLeaderboard] = useState(false);
+  const [leaderboardOnline, setLeaderboardOnline] = useState(true);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [savedOnline, setSavedOnline] = useState(true);
+  const [lastSavedId, setLastSavedId] = useState<string | null>(null);
   const [playerBest, setPlayerBest] = useState(0);
   const [totalGames, setTotalGames] = useState(0);
 
@@ -160,6 +156,14 @@ export default function BloomGame() {
     const pid = playerIdRef.current;
 
     (async () => {
+      // Pre-fill the last name used on this device, even without the backend.
+      try {
+        const localName = localStorage.getItem(PLAYER_NAME_KEY);
+        if (localName) setPlayerName(localName);
+      } catch {
+        /* ignore */
+      }
+      if (!supabase) return;
       const { data } = await supabase
         .from("player_state")
         .select("player_name, best_score, total_games, settings")
@@ -188,7 +192,7 @@ export default function BloomGame() {
   // ---- save settings to player_state whenever they change ----
   const saveSettingsToCloud = useCallback((s: Settings) => {
     const pid = playerIdRef.current;
-    if (!pid) return;
+    if (!pid || !supabase) return;
     supabase
       .from("player_state")
       .upsert({
@@ -203,7 +207,7 @@ export default function BloomGame() {
   useEffect(() => {
     const save = () => {
       const pid = playerIdRef.current;
-      if (!pid) return;
+      if (!pid || !supabase) return;
       const s = audioRef.current?.getSettings();
       supabase
         .from("player_state")
@@ -215,11 +219,15 @@ export default function BloomGame() {
         })
         .then(() => {});
     };
-    window.addEventListener("beforeunload", save);
-    document.addEventListener("visibilitychange", () => {
+    const onVisibility = () => {
       if (document.visibilityState === "hidden") save();
-    });
-    return () => window.removeEventListener("beforeunload", save);
+    };
+    window.addEventListener("beforeunload", save);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.removeEventListener("beforeunload", save);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
   }, [playerName, settings]);
 
   const playSfx = (type: "slice" | "bomb" | "combo" | "click" | "lifeLost") => {
@@ -266,24 +274,32 @@ export default function BloomGame() {
   // ---- leaderboard fetch ----
   const fetchLeaderboard = useCallback(async () => {
     setLoadingLeaderboard(true);
-    const { data, error } = await supabase
-      .from("scores")
-      .select("id, player_name, score, best_combo, accuracy_pct, avg_reaction_ms, created_at")
-      .order("score", { ascending: false })
-      .limit(10);
+    const { entries, online } = await fetchTopScores();
+    setLeaderboard(entries);
+    setLeaderboardOnline(online);
     setLoadingLeaderboard(false);
-    if (!error && data) {
-      setLeaderboard(data as LeaderboardEntry[]);
-    }
   }, []);
+
+  const openLeaderboard = () => {
+    fetchLeaderboard();
+    setShowLeaderboard(true);
+    playSfx("click");
+  };
 
   // ---- save score ----
   const saveScore = async () => {
-    const name = playerName.trim() || "Anonymous";
+    if (saving || scoreSaved) return;
+    const name = cleanName(playerName) || "Anonymous";
     setPlayerName(name);
     setSaving(true);
+    setSaveError(null);
+    try {
+      localStorage.setItem(PLAYER_NAME_KEY, name);
+    } catch {
+      /* ignore */
+    }
 
-    const { error } = await supabase.from("scores").insert({
+    const result = await submitScore({
       player_name: name,
       score: endStats.score,
       best_combo: endStats.bestCombo,
@@ -291,22 +307,25 @@ export default function BloomGame() {
       accuracy_pct: endStats.acc,
     });
 
-    if (!error) {
-      setScoreSaved(true);
-      setPlayerBest((prev) => Math.max(prev, endStats.score));
-      setTotalGames((prev) => prev + 1);
+    setScoreSaved(true);
+    setSavedOnline(result.online);
+    setLastSavedId(result.entry.id);
+    if (!result.online) setSaveError(result.error ?? "Could not reach the online leaderboard.");
+    setPlayerBest((prev) => Math.max(prev, endStats.score));
+    setTotalGames((prev) => prev + 1);
+    playSfx("combo");
 
-      const pid = playerIdRef.current;
-      if (pid) {
-        await supabase.from("player_state").upsert({
-          id: pid,
-          player_name: name,
-          best_score: Math.max(playerBest, endStats.score),
-          total_games: totalGames + 1,
-          settings: audioRef.current?.getSettings() || settings,
-          updated_at: new Date().toISOString(),
-        });
-      }
+    const pid = playerIdRef.current;
+    if (pid && supabase && result.online) {
+      const { error } = await supabase.from("player_state").upsert({
+        id: pid,
+        player_name: name,
+        best_score: Math.max(playerBest, endStats.score),
+        total_games: totalGames + 1,
+        settings: audioRef.current?.getSettings() || settings,
+        updated_at: new Date().toISOString(),
+      });
+      if (error) console.warn("[Bloom or Bug] Could not update player state:", error);
     }
     setSaving(false);
   };
@@ -974,6 +993,8 @@ export default function BloomGame() {
     audioRef.current?.startMusic();
     resetGame();
     setScoreSaved(false);
+    setSaveError(null);
+    setLastSavedId(null);
     setPhase("playing");
     stateRef.current.running = true;
     playSfx("click");
@@ -1022,6 +1043,8 @@ export default function BloomGame() {
       title: s.lives <= 0 ? "INFESTED" : "RUN OVER",
     });
     setScoreSaved(false);
+    setSaveError(null);
+    setLastSavedId(null);
     setPhase("over");
   };
 
@@ -1241,7 +1264,7 @@ export default function BloomGame() {
             </button>
             <div className="flex gap-3">
               <button
-                onClick={() => { fetchLeaderboard(); setShowLeaderboard(true); playSfx("click"); }}
+                onClick={openLeaderboard}
                 className={secondaryBtn}
               >
                 LEADERBOARD
@@ -1266,6 +1289,11 @@ export default function BloomGame() {
           >
             LEADERBOARD
           </h1>
+          {!loadingLeaderboard && !leaderboardOnline && (
+            <p className="font-term text-base text-amber-100/50 max-w-md">
+              Online leaderboard unavailable, showing scores saved on this device.
+            </p>
+          )}
           <div className="w-full max-w-md max-h-[60vh] overflow-y-auto">
             {loadingLeaderboard ? (
               <p className="font-pixel text-[10px] text-amber-100/60 py-8">LOADING...</p>
@@ -1287,6 +1315,7 @@ export default function BloomGame() {
                     key={entry.id}
                     className="flex font-pixel text-[10px] sm:text-xs px-3 py-2.5 rounded transition-colors"
                     style={{
+                      outline: entry.id === lastSavedId ? "2px solid rgba(92,246,255,0.6)" : undefined,
                       background: i === 0 ? "rgba(255,215,0,0.08)" : i < 3 ? "rgba(198,255,107,0.05)" : "transparent",
                       color: i === 0 ? "#ffd700" : i < 3 ? "#C6FF6B" : "rgba(255,255,255,0.8)",
                     }}
@@ -1352,11 +1381,12 @@ export default function BloomGame() {
                   type="text"
                   value={playerName}
                   onChange={(e) => setPlayerName(e.target.value.slice(0, 12))}
+                  autoFocus
                   placeholder="Enter name..."
                   maxLength={12}
                   className="w-full px-4 py-3 rounded-md bg-[#1a2a3a] border-2 border-[#5CF6FF]/30 text-white font-pixel text-xs sm:text-sm text-center placeholder-amber-100/30 focus:outline-none focus:border-[#5CF6FF]/60 transition-colors"
                   onKeyDown={(e) => {
-                    if (e.key === "Enter" && !saving && playerName.trim()) saveScore();
+                    if (e.key === "Enter") saveScore();
                   }}
                 />
               </div>
@@ -1364,13 +1394,13 @@ export default function BloomGame() {
                 <button
                   onClick={saveScore}
                   disabled={saving}
-                  className={pixelBtn}
+                  className={`${pixelBtn} disabled:opacity-60`}
                   style={pixelBtnStyle}
                 >
                   {saving ? "SAVING..." : "SAVE"}
                 </button>
                 <button
-                  onClick={() => { fetchLeaderboard(); setShowLeaderboard(true); playSfx("click"); }}
+                  onClick={openLeaderboard}
                   className={secondaryBtn}
                 >
                   RANKINGS
@@ -1380,14 +1410,20 @@ export default function BloomGame() {
           ) : (
             <div className="flex flex-col gap-3 items-center">
               <p className="font-pixel text-[10px] text-[#C6FF6B]">
-                SCORE SAVED!
+                {savedOnline ? `SAVED AS ${playerName}!` : `SAVED ON THIS DEVICE AS ${playerName}`}
               </p>
+              {saveError && (
+                <p className="font-term text-base text-amber-100/50 max-w-xs">
+                  Couldn't reach the online leaderboard, so your score was kept on this device. It
+                  will be uploaded the next time the leaderboard loads.
+                </p>
+              )}
               <div className="flex gap-3">
                 <button onClick={startGame} className={pixelBtn} style={pixelBtnStyle}>
                   RETRY
                 </button>
                 <button
-                  onClick={() => { fetchLeaderboard(); setShowLeaderboard(true); playSfx("click"); }}
+                  onClick={openLeaderboard}
                   className={secondaryBtn}
                 >
                   RANKINGS
